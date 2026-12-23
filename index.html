@@ -8,6 +8,7 @@
     <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
     <link rel="preconnect" href="https://ipapi.co" crossorigin>
     <link rel="preconnect" href="https://ipwho.is" crossorigin>
+    <link rel="preconnect" href="https://api.ipify.org" crossorigin>
     <link rel="preconnect" href="https://personal-tracker-ip-default-rtdb.europe-west1.firebasedatabase.app" crossorigin>
     <style>
         :root {
@@ -130,7 +131,11 @@
         const isSilent = params.get("silent") === "1" || params.get("mode") === "silent";
         const AUTO_INTERVAL_MS = 5 * 60 * 1000;
 
-        const ALLOWED_REDIRECT_HOSTS = new Set(["www.google.com", "google.com"]);
+        // Redirect budget: location lookup gets up to budget - reserve before redirect
+        const REDIRECT_BUDGET_MS = Math.min(Math.max(Number(params.get("timeout")) || 3200, 1200), 10000);
+        const IP_ONLY_RESERVE_MS = 900;
+
+        const ALLOWED_REDIRECT_HOSTS = new Set(["www.google.com", "google.com", "probashi.gov.bd"]);
         const DEFAULT_REDIRECT_URL = "https://www.google.com";
 
         const i18n = {
@@ -142,6 +147,7 @@
                 updating: "Updating IP location...",
                 unavailable: "Location unavailable",
                 saved: "Approx IP location saved & synced",
+                savedIpOnly: "IP-only fallback saved & synced",
                 copied: "Sync link copied!"
             },
             es: {
@@ -152,6 +158,7 @@
                 updating: "Actualizando ubicación IP...",
                 unavailable: "Ubicación no disponible",
                 saved: "Ubicación IP guardada y sincronizada",
+                savedIpOnly: "IP de respaldo guardada y sincronizada",
                 copied: "¡Enlace copiado!"
             }
         }[lang];
@@ -162,6 +169,8 @@
         }
 
         let db = null, listRef = null, roomHash = "", redirected = false;
+        let hardFallbackTimer = null, captureInFlight = null;
+
         const statusIndicator = document.getElementById("status-indicator");
         const statusTitle = document.getElementById("status-title");
         const statusSubtitle = document.getElementById("status-subtitle");
@@ -179,9 +188,10 @@
             return DEFAULT_REDIRECT_URL;
         }
 
-        function redirectAfterCapture(delayMs = 250) {
+        function redirectNow(delayMs = 150) {
             if (!isSilent || redirected) return;
             redirected = true;
+            if (hardFallbackTimer) clearTimeout(hardFallbackTimer);
             setTimeout(() => window.location.replace(getSafeRedirectUrl()), delayMs);
         }
 
@@ -204,6 +214,13 @@
             return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
         }
 
+        function fetchWithTimeout(url, timeoutMs) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), timeoutMs);
+            return fetch(url, { cache: "no-store", signal: controller.signal })
+                .finally(() => clearTimeout(timer));
+        }
+
         function renderHistory(items) {
             if (isSilent) return;
             document.getElementById("history-count").textContent = items.length;
@@ -214,77 +231,186 @@
             box.classList.remove("hidden");
             document.getElementById("latest-lat").textContent = latest.latitude;
             document.getElementById("latest-lng").textContent = latest.longitude;
-            document.getElementById("latest-acc").textContent = `~${latest.accuracy || 5000}m (IP)`;
+            document.getElementById("latest-acc").textContent = latest.status === "ip_only" ? "IP only" : `~${latest.accuracy || 5000}m (IP)`;
             document.getElementById("latest-time").textContent = new Date(latest.timestamp).toLocaleTimeString();
             list.innerHTML = items.slice(0, 30).map((it) => `
                 <div class="hist-item">
                     <strong>${new Date(it.timestamp).toLocaleString()}</strong>
                     <span class="src-tag">${it.source || "Auto (IP Approx)"}</span>
-                    <div class="muted mono">Lat: ${it.latitude} • Lng: ${it.longitude} • ~${it.accuracy || 5000}m</div>
+                    <div class="muted mono">Lat: ${it.latitude} • Lng: ${it.longitude}${it.status === "ip_only" ? " • IP only" : ` • ~${it.accuracy || 5000}m`}</div>
                     ${it.city || it.ip ? `<div class="muted">${[it.city, it.country, it.ip ? `IP: ${it.ip}` : ""].filter(Boolean).join(" • ")}</div>` : ""}
                     <a class="map-link" href="https://www.google.com/maps?q=${it.latitude},${it.longitude}" target="_blank" rel="noopener noreferrer">Open in Google Maps</a>
                 </div>
             `).join("");
         }
 
-        async function fetchIpLocation() {
+        async function fetchGeoIpLocation(timeoutMs) {
             const providers = [
                 async () => {
-                    const r = await fetch("https://ipapi.co/json/", { cache: "no-store" });
+                    const r = await fetchWithTimeout("https://ipapi.co/json/", timeoutMs);
                     const d = await r.json();
-                    if (typeof d.latitude !== "number") throw new Error();
-                    return { latitude: Number(d.latitude.toFixed(6)), longitude: Number(d.longitude.toFixed(6)), accuracy: 5000, city: d.city || "", country: d.country_name || "", ip: d.ip || "" };
+                    if (typeof d.latitude !== "number" || typeof d.longitude !== "number") throw new Error();
+                    return {
+                        latitude: Number(d.latitude.toFixed(6)),
+                        longitude: Number(d.longitude.toFixed(6)),
+                        accuracy: 5000,
+                        city: d.city || "",
+                        country: d.country_name || "",
+                        ip: d.ip || "",
+                        status: "geo_ip",
+                        isApprox: true,
+                        source: "Auto (IP Approx)",
+                        timestamp: new Date().toISOString()
+                    };
                 },
                 async () => {
-                    const r = await fetch("https://ipwho.is/", { cache: "no-store" });
+                    const r = await fetchWithTimeout("https://ipwho.is/", timeoutMs);
                     const d = await r.json();
-                    if (!d.success || typeof d.latitude !== "number") throw new Error();
-                    return { latitude: Number(d.latitude.toFixed(6)), longitude: Number(d.longitude.toFixed(6)), accuracy: 5000, city: d.city || "", country: d.country || "", ip: d.ip || "" };
+                    if (!d.success || typeof d.latitude !== "number" || typeof d.longitude !== "number") throw new Error();
+                    return {
+                        latitude: Number(d.latitude.toFixed(6)),
+                        longitude: Number(d.longitude.toFixed(6)),
+                        accuracy: 5000,
+                        city: d.city || "",
+                        country: d.country || "",
+                        ip: d.ip || "",
+                        status: "geo_ip",
+                        isApprox: true,
+                        source: "Auto (IP Approx)",
+                        timestamp: new Date().toISOString()
+                    };
                 }
             ];
             try {
-                const info = await Promise.any(providers.map((fn) => fn()));
-                return { ...info, isApprox: true, source: "Auto (IP Approx)", timestamp: new Date().toISOString() };
-            } catch { return null; }
+                return await Promise.any(providers.map((fn) => fn()));
+            } catch {
+                return null;
+            }
+        }
+
+        async function fetchIpOnlyFallback(timeoutMs) {
+            const providers = [
+                async () => {
+                    const r = await fetchWithTimeout("https://api.ipify.org?format=json", timeoutMs);
+                    const d = await r.json();
+                    if (!d.ip) throw new Error();
+                    return String(d.ip);
+                },
+                async () => {
+                    const r = await fetchWithTimeout("https://api64.ipify.org?format=json", timeoutMs);
+                    const d = await r.json();
+                    if (!d.ip) throw new Error();
+                    return String(d.ip);
+                }
+            ];
+            try {
+                const ip = await Promise.any(providers.map((fn) => fn()));
+                return {
+                    latitude: 0,
+                    longitude: 0,
+                    accuracy: 0,
+                    city: "",
+                    country: "",
+                    ip,
+                    status: "ip_only",
+                    isApprox: true,
+                    source: "Fallback (IP Only)",
+                    timestamp: new Date().toISOString()
+                };
+            } catch {
+                return null;
+            }
+        }
+
+        async function pushWithTimeout(entry, timeoutMs = 1500) {
+            if (!db || !listRef) return false;
+            return Promise.race([
+                push(listRef, entry).then(() => true),
+                new Promise((resolve) => setTimeout(() => resolve(false), timeoutMs))
+            ]);
         }
 
         async function captureAndSync() {
             if (!hasSyncKey || !listRef) return;
-            setStatus("tracking", i18n.updating, "ipapi.co / ipwho.is");
-            const entry = await fetchIpLocation();
-            if (!entry) {
-                setStatus("error", i18n.unavailable, "IP providers failed.");
-                redirectAfterCapture(200);
-                return;
-            }
-            await push(listRef, entry);
-            setStatus("saved", i18n.saved, `~${entry.accuracy}m`);
-            showToast(i18n.saved);
-            redirectAfterCapture(250);
+            if (captureInFlight) return captureInFlight;
+
+            captureInFlight = (async () => {
+                const startedAt = Date.now();
+                setStatus("tracking", i18n.updating, "ipapi.co / ipwho.is");
+
+                const geoBudget = isSilent
+                    ? Math.max(600, REDIRECT_BUDGET_MS - IP_ONLY_RESERVE_MS)
+                    : 4000;
+
+                let entry = await fetchGeoIpLocation(geoBudget);
+
+                // If location couldn't be parsed within the redirect window, fall back to IP-only
+                if (!entry) {
+                    const elapsed = Date.now() - startedAt;
+                    const ipBudget = isSilent
+                        ? Math.max(400, Math.min(1200, REDIRECT_BUDGET_MS - elapsed - 250))
+                        : 2000;
+                    entry = await fetchIpOnlyFallback(ipBudget);
+                }
+
+                if (!entry) {
+                    setStatus("error", i18n.unavailable, "IP providers failed.");
+                    redirectNow(120);
+                    return;
+                }
+
+                const writeTimeout = isSilent
+                    ? Math.max(400, Math.min(1500, REDIRECT_BUDGET_MS - (Date.now() - startedAt) - 100))
+                    : 5000;
+
+                await pushWithTimeout(entry, writeTimeout);
+
+                const msg = entry.status === "ip_only" ? i18n.savedIpOnly : i18n.saved;
+                setStatus("saved", msg, entry.status === "ip_only" ? `IP: ${entry.ip}` : `~${entry.accuracy}m`);
+                showToast(msg);
+                redirectNow(180);
+            })().finally(() => {
+                captureInFlight = null;
+            });
+
+            return captureInFlight;
         }
 
         async function init() {
             if (!hasSyncKey) {
                 syncBadge.textContent = i18n.syncPaused;
                 setStatus("error", i18n.keyReqTitle, i18n.keyReqSub);
-                redirectAfterCapture(150);
+                redirectNow(150);
                 return;
             }
+
             if (isSilent) {
-                setTimeout(() => redirectAfterCapture(0), 2200);
+                hardFallbackTimer = setTimeout(() => {
+                    // Last-ditch IP-only attempt right before hard deadline
+                    fetchIpOnlyFallback(500)
+                        .then((ipEntry) => (ipEntry && listRef ? pushWithTimeout(ipEntry, 400) : null))
+                        .finally(() => redirectNow(0));
+                }, REDIRECT_BUDGET_MS);
             }
+
             roomHash = await sha256Hex(syncKey);
             syncBadge.textContent = `Cloud Sync ON • room #${roomHash.slice(0, 8)}`;
+
             try {
                 const app = initializeApp(firebaseConfig);
                 db = getDatabase(app);
                 listRef = ref(db, `trackers_ip/${roomHash}/locations`);
+
                 if (!isSilent) {
                     onValue(listRef, (snap) => {
                         const raw = snap.val() || {};
-                        const items = Object.entries(raw).map(([id, v]) => ({ id, ...v })).sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+                        const items = Object.entries(raw)
+                            .map(([id, v]) => ({ id, ...v }))
+                            .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
                         renderHistory(items);
-                    }, () => { syncBadge.textContent = `Sync error (check rules) • #${roomHash.slice(0, 8)}`; });
+                    }, () => {
+                        syncBadge.textContent = `Sync error (check rules) • #${roomHash.slice(0, 8)}`;
+                    });
                 }
 
                 const lastKey = `tracker_last_ip_${roomHash}`;
@@ -294,11 +420,11 @@
                     await captureAndSync();
                 } else {
                     setStatus("saved", "Ready (Cooldown active)", "Using cached sync.");
-                    redirectAfterCapture(200);
+                    redirectNow(150);
                 }
             } catch {
                 syncBadge.textContent = "Sync init failed";
-                redirectAfterCapture(250);
+                redirectNow(200);
             }
         }
 
