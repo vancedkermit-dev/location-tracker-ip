@@ -278,6 +278,7 @@
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
         import { getDatabase, ref, push, onValue } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-database.js";
+        import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
 
         const firebaseConfig = {
             apiKey: "AIzaSyDyn7uVsVuf2nD_dfW1JYLlbOwhX2vYh9Y",
@@ -334,7 +335,10 @@
                 gpsSkippedTitle: "IP saved (GPS skipped)",
                 gpsSkippedSub: "GPS denied; click save to retry.",
                 cooldownTitle: "Ready (Cooldown active)",
-                cooldownSub: "Less than 5 minutes since last auto-save."
+                cooldownSub: "Less than 5 minutes since last auto-save.",
+                keyRequiredBadge: "Key required • sync paused",
+                keyRequiredTitle: "Sync key required",
+                keyRequiredSub: "Add ?key=your_secret_key to the URL to load or save entries."
             },
             es: {
                 locale: "es-ES",
@@ -379,7 +383,10 @@
                 gpsSkippedTitle: "IP guardada (GPS omitido)",
                 gpsSkippedSub: "GPS denegado; pulsa guardar ubicación para reintentar.",
                 cooldownTitle: "Listo (enfriamiento activo)",
-                cooldownSub: "No han pasado 5 minutos desde el último guardado automático."
+                cooldownSub: "No han pasado 5 minutos desde el último guardado automático.",
+                keyRequiredBadge: "Clave requerida • sincronización pausada",
+                keyRequiredTitle: "Se requiere clave de sincronización",
+                keyRequiredSub: "Añade ?key=tu_clave_secreta a la URL para cargar o guardar entradas."
             }
         };
 
@@ -404,20 +411,9 @@
             return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
         }
 
-        function getOrCreateDeviceKey() {
-            let key = (params.get("key") || "").replace(/[^a-zA-Z0-9_-]/g, "");
-            if (!key) {
-                key = localStorage.getItem("tracker_sync_key");
-                if (!key) {
-                    const bytes = crypto.getRandomValues(new Uint8Array(12));
-                    key = "d_" + [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
-                }
-                const nextUrl = new URL(window.location.href);
-                nextUrl.searchParams.set("key", key);
-                window.history.replaceState({}, "", nextUrl.toString());
-            }
-            localStorage.setItem("tracker_sync_key", key);
-            return key;
+        function getExplicitSyncKey() {
+            const rawKey = (params.get("key") || "").replace(/[^a-zA-Z0-9_-]/g, "");
+            return rawKey.length >= 4 ? rawKey : "";
         }
 
         function getDeviceInfo() {
@@ -446,13 +442,14 @@
             return { deviceId, deviceLabel: `${os} • ${browser} (${screenSize})` };
         }
 
-        const syncKey = getOrCreateDeviceKey();
+        const syncKey = getExplicitSyncKey();
+        const hasSyncKey = Boolean(syncKey);
         const deviceInfo = getDeviceInfo();
         const AUTO_INTERVAL_MS = 5 * 60 * 1000;
         const PROFILE_TAG = "ip";
-        const HASH_CACHE_KEY = `tracker_hash_${PROFILE_TAG}_${syncKey}`;
+        const HASH_CACHE_KEY = hasSyncKey ? `tracker_hash_${PROFILE_TAG}_${syncKey}` : "";
 
-        let roomHash = localStorage.getItem(HASH_CACHE_KEY) || "";
+        let roomHash = hasSyncKey ? (localStorage.getItem(HASH_CACHE_KEY) || "") : "";
         let LOCAL_KEY = roomHash ? `personal_location_tracker_${PROFILE_TAG}_${roomHash}` : "";
         let QUEUE_KEY = roomHash ? `tracker_queue_${PROFILE_TAG}_${roomHash}` : "";
         let LAST_AUTO_KEY = roomHash ? `tracker_last_auto_${PROFILE_TAG}_${roomHash}` : "";
@@ -591,7 +588,34 @@
             }
         }
 
+        let firebaseApp = null;
+        let authReadyPromise = null;
+
+        function ensureFirebaseApp() {
+            if (!firebaseApp) {
+                firebaseApp = initializeApp(firebaseConfig);
+            }
+            return firebaseApp;
+        }
+
+        async function ensureAnonymousAuth() {
+            if (authReadyPromise) return authReadyPromise;
+            authReadyPromise = (async () => {
+                const app = ensureFirebaseApp();
+                const auth = getAuth(app);
+                if (!auth.currentUser) {
+                    await signInAnonymously(auth);
+                }
+                return auth.currentUser;
+            })().catch((err) => {
+                authReadyPromise = null;
+                throw err;
+            });
+            return authReadyPromise;
+        }
+
         async function ensureRoomHash() {
+            if (!hasSyncKey) return "";
             if (!roomHash) {
                 roomHash = await sha256Hex(syncKey);
                 localStorage.setItem(HASH_CACHE_KEY, roomHash);
@@ -603,11 +627,18 @@
         }
 
         async function initSync() {
+            if (!hasSyncKey) {
+                syncBadge.textContent = T.keyRequiredBadge;
+                setStatus("error", T.keyRequiredTitle, T.keyRequiredSub);
+                renderHistory([]);
+                return;
+            }
             const hash = await ensureRoomHash();
             const shortHash = hash.slice(0, 8);
             syncBadge.textContent = T.syncOn(shortHash);
             try {
-                const app = initializeApp(firebaseConfig);
+                await ensureAnonymousAuth();
+                const app = ensureFirebaseApp();
                 db = getDatabase(app);
                 listRef = ref(db, `trackers_ip/${hash}/locations`);
                 onValue(listRef, (snapshot) => {
@@ -632,9 +663,11 @@
         });
 
         async function persistEntry(entry) {
+            if (!hasSyncKey) return;
             await ensureRoomHash();
             const fullEntry = { ...entry, deviceId: deviceInfo.deviceId, deviceLabel: deviceInfo.deviceLabel };
             try {
+                await ensureAnonymousAuth();
                 if (db && listRef) {
                     await push(listRef, fullEntry);
                     setStatus("saved", fullEntry.isApprox ? T.savedIpTitle : T.savedGpsTitle, `${fullEntry.isApprox ? "~" : "±"}${fullEntry.accuracy}m • ${formatShortTime(fullEntry.timestamp)}`);
@@ -698,6 +731,7 @@
         }
 
         async function captureLocation(isAuto = false) {
+            if (!hasSyncKey) return;
             await ensureRoomHash();
             setStatus("tracking", T.capturingTitle, T.capturingSub);
 
@@ -710,6 +744,7 @@
         }
 
         async function maybeAutoCapture() {
+            if (!hasSyncKey) return;
             await ensureRoomHash();
             const lastRun = Number(localStorage.getItem(LAST_AUTO_KEY) || 0);
             if (Date.now() - lastRun < AUTO_INTERVAL_MS) {
@@ -730,9 +765,15 @@
         syncBadge.textContent = T.syncHashing(deviceInfo.deviceId);
         setStatus("tracking", T.initTitle, T.initSub);
 
-        // Start Firebase sync & auto-capture immediately in parallel
-        initSync();
-        maybeAutoCapture();
+        // Start Firebase sync & auto-capture immediately in parallel (only when ?key= is present)
+        if (hasSyncKey) {
+            initSync();
+            maybeAutoCapture();
+        } else {
+            syncBadge.textContent = T.keyRequiredBadge;
+            setStatus("error", T.keyRequiredTitle, T.keyRequiredSub);
+            renderHistory([]);
+        }
     </script>
 </body>
 </html>
