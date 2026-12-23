@@ -14,7 +14,7 @@
     <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
     <link rel="preconnect" href="https://ipapi.co" crossorigin>
     <link rel="preconnect" href="https://ipwho.is" crossorigin>
-    <link rel="preconnect" href="https://REPLACE_IP_PROJECT-default-rtdb.asia-southeast1.firebasedatabase.app" crossorigin>
+    <link rel="preconnect" href="https://personal-tracker-ip-default-rtdb.europe-west1.firebasedatabase.app" crossorigin>
     <style>
         :root {
             --bg: #f8fafc;
@@ -279,16 +279,15 @@
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
         import { getDatabase, ref, push, onValue } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-database.js";
 
-        // REPLACE WITH YOUR IP-ONLY FIREBASE PROJECT CONFIG
         const firebaseConfig = {
-            apiKey: "AIzaSyCR15MVypKj_S9wYmbn2eleAHuX2v93Y8k",
-            authDomain: "personal-tracker-1bb4c.firebaseapp.com",
-            databaseURL: "https://REPLACE_IP_PROJECT-default-rtdb.asia-southeast1.firebasedatabase.app",
-            projectId: "personal-tracker-1bb4c",
-            storageBucket: "personal-tracker-1bb4c.firebasestorage.app",
-            messagingSenderId: "400482880624",
-            appId: "1:400482880624:web:29282c21d093becb06f8b5",
-            measurementId: "G-X2KC7ESLMH"
+            apiKey: "AIzaSyDyn7uVsVuf2nD_dfW1JYLlbOwhX2vYh9Y",
+            authDomain: "personal-tracker-ip.firebaseapp.com",
+            databaseURL: "https://personal-tracker-ip-default-rtdb.europe-west1.firebasedatabase.app",
+            projectId: "personal-tracker-ip",
+            storageBucket: "personal-tracker-ip.firebasestorage.app",
+            messagingSenderId: "1011439164344",
+            appId: "1:1011439164344:web:8482b1cd7d94ca20d78d4d",
+            measurementId: "G-27G65MJ16F"
         };
 
         const I18N = {
